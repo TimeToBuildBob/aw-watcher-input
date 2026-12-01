@@ -5,7 +5,14 @@ Drop-in replacements for the pynput-based listeners from aw-watcher-afk
 when running under Wayland, where pynput cannot capture global input events.
 
 Requires the ``evdev`` package and read access to ``/dev/input/event*``
-devices — typically via membership in the ``input`` group.
+devices — typically via membership in the ``input`` group. That membership
+lets every process of the user read raw input from all devices, keystrokes
+included; this watcher only counts events, but the grant is session-wide.
+
+Units differ from the X11 (pynput) listener: Wayland gives clients no global
+cursor position, so ``deltaX``/``deltaY`` are raw device units (mouse counts,
+touchpad coordinates) rather than on-screen pixels. Treat them as an activity
+magnitude, not a distance comparable across session types or devices.
 
 Devices are re-enumerated periodically: Bluetooth peripherals reconnect after
 idle or suspend, USB devices are replugged, and docking stations re-appear as
@@ -29,7 +36,7 @@ def _is_keyboard(device) -> bool:
     """Return True if *device* looks like a real keyboard (not a gamepad)."""
     import evdev
 
-    caps = device.capabilities()
+    caps = device.capabilities(absinfo=False)
     if evdev.ecodes.EV_KEY not in caps:
         return False
     keys = set(caps[evdev.ecodes.EV_KEY])
@@ -44,18 +51,34 @@ def _is_keyboard(device) -> bool:
 
 
 def _is_mouse(device) -> bool:
-    """Return True if *device* exposes relative pointing axes.
+    """Return True if *device* is a relative pointer (mouse, trackpoint) or a touchpad.
 
     Hybrid keyboard+pointer devices can be read by both listeners: the mouse
     reader filters button codes so keyboard presses are not counted as clicks.
     """
     import evdev
 
-    caps = device.capabilities()
-    if evdev.ecodes.EV_REL not in caps:
-        return False
-    axes = set(caps[evdev.ecodes.EV_REL])
-    return evdev.ecodes.REL_X in axes and evdev.ecodes.REL_Y in axes
+    caps = device.capabilities(absinfo=False)
+    rel = set(caps.get(evdev.ecodes.EV_REL, ()))
+    if evdev.ecodes.REL_X in rel and evdev.ecodes.REL_Y in rel:
+        return True
+    return _is_touchpad(evdev, caps)
+
+
+def _is_touchpad(evdev, caps) -> bool:
+    """Return True for absolute-axis touchpads, the usual laptop pointer.
+
+    Uses udev's touchpad heuristic: ``ABS_X``/``ABS_Y`` plus ``BTN_TOOL_FINGER``,
+    and no ``BTN_TOOL_PEN`` (graphics tablets also report finger tools).
+    """
+    abs_axes = set(caps.get(evdev.ecodes.EV_ABS, ()))
+    keys = set(caps.get(evdev.ecodes.EV_KEY, ()))
+    return (
+        evdev.ecodes.ABS_X in abs_axes
+        and evdev.ecodes.ABS_Y in abs_axes
+        and evdev.ecodes.BTN_TOOL_FINGER in keys
+        and evdev.ecodes.BTN_TOOL_PEN not in keys
+    )
 
 
 def _is_mouse_button(evdev, code: int) -> bool:
@@ -277,30 +300,64 @@ class EvdevMouseListener(_EvdevListener):
 
     def _read_events(self, device) -> None:
         evdev = self._evdev()
+        ecodes = evdev.ecodes
+        # Touchpads report absolute finger positions. Movement is the change
+        # between consecutive positions while the same finger set stays down;
+        # a touch, lift or finger-count change starts a new stroke, so the
+        # jump between strokes is not counted as movement.
+        last_abs: Dict[int, Optional[int]] = {ecodes.ABS_X: None, ecodes.ABS_Y: None}
+        fingers = 0
+        tool_fingers = {
+            ecodes.BTN_TOOL_FINGER: 1,
+            ecodes.BTN_TOOL_DOUBLETAP: 2,
+            ecodes.BTN_TOOL_TRIPLETAP: 3,
+            ecodes.BTN_TOOL_QUADTAP: 4,
+        }
 
         try:
             for event in device.read_loop():
                 if self._stop_event.is_set():
                     break
-                if (
-                    event.type == evdev.ecodes.EV_KEY
+                if event.type == ecodes.EV_KEY and event.code in tool_fingers:
+                    if event.value == 1:
+                        fingers = tool_fingers[event.code]
+                    elif fingers == tool_fingers[event.code]:
+                        fingers = 0
+                    last_abs = dict.fromkeys(last_abs)
+                elif event.type == ecodes.EV_KEY and event.code == ecodes.BTN_TOUCH:
+                    last_abs = dict.fromkeys(last_abs)
+                elif (
+                    event.type == ecodes.EV_KEY
                     and event.value == 1
                     and _is_mouse_button(evdev, event.code)
                 ):
                     # Only mouse buttons, not keyboard keys on hybrid devices.
+                    # Clickpad presses arrive as BTN_LEFT; tap-to-click is
+                    # synthesised by libinput and never reaches evdev.
                     with self._lock:
                         self.event_data["clicks"] += 1
                     self.new_event.set()
-                elif event.type == evdev.ecodes.EV_REL:
+                elif event.type == ecodes.EV_REL:
                     with self._lock:
-                        if event.code == evdev.ecodes.REL_X:
+                        if event.code == ecodes.REL_X:
                             self.event_data["deltaX"] += abs(event.value)
-                        elif event.code == evdev.ecodes.REL_Y:
+                        elif event.code == ecodes.REL_Y:
                             self.event_data["deltaY"] += abs(event.value)
-                        elif event.code == evdev.ecodes.REL_WHEEL:
+                        elif event.code == ecodes.REL_WHEEL:
                             self.event_data["scrollY"] += abs(event.value)
-                        elif event.code == evdev.ecodes.REL_HWHEEL:
+                        elif event.code == ecodes.REL_HWHEEL:
                             self.event_data["scrollX"] += abs(event.value)
+                    self.new_event.set()
+                elif event.type == ecodes.EV_ABS and event.code in last_abs:
+                    previous = last_abs[event.code]
+                    last_abs[event.code] = event.value
+                    if previous is None or fingers == 0:
+                        continue
+                    # Two-finger motion is scrolling on a touchpad.
+                    axis = "X" if event.code == ecodes.ABS_X else "Y"
+                    field = f"scroll{axis}" if fingers >= 2 else f"delta{axis}"
+                    with self._lock:
+                        self.event_data[field] += abs(event.value - previous)
                     self.new_event.set()
         except (OSError, IOError):
             self.logger.debug("Mouse device %s disconnected", device.path)

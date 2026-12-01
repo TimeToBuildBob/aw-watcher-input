@@ -2,7 +2,6 @@
 
 import os
 import sys
-import threading
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -16,6 +15,7 @@ from aw_watcher_input.listeners_wayland import (
 ECODES = SimpleNamespace(
     EV_KEY=1,
     EV_REL=2,
+    EV_ABS=3,
     KEY_A=30,
     KEY_Z=44,
     KEY_SPACE=57,
@@ -25,6 +25,14 @@ ECODES = SimpleNamespace(
     BTN_LEFT=272,
     BTN_TASK=279,
     BTN_JOYSTICK=288,
+    BTN_TOOL_PEN=320,
+    BTN_TOOL_FINGER=325,
+    BTN_TOUCH=330,
+    BTN_TOOL_DOUBLETAP=333,
+    BTN_TOOL_TRIPLETAP=334,
+    BTN_TOOL_QUADTAP=335,
+    ABS_X=0,
+    ABS_Y=1,
     REL_X=0,
     REL_Y=1,
     REL_HWHEEL=6,
@@ -32,18 +40,36 @@ ECODES = SimpleNamespace(
 )
 
 
+HYBRID_CAPS = {
+    ECODES.EV_KEY: [ECODES.KEY_A, ECODES.BTN_LEFT],
+    ECODES.EV_REL: [ECODES.REL_X, ECODES.REL_Y],
+}
+TOUCHPAD_CAPS = {
+    ECODES.EV_KEY: [
+        ECODES.BTN_LEFT,
+        ECODES.BTN_TOOL_FINGER,
+        ECODES.BTN_TOUCH,
+        ECODES.BTN_TOOL_DOUBLETAP,
+    ],
+    ECODES.EV_ABS: [ECODES.ABS_X, ECODES.ABS_Y],
+}
+
+
 class Device:
-    def __init__(self, events=(), path="/dev/input/event0", name="test-device"):
+    def __init__(
+        self, events=(), path="/dev/input/event0", name="test-device", caps=None
+    ):
         self.events = events
         self.path = path
         self.name = name
+        self.caps = HYBRID_CAPS if caps is None else caps
         self.closed = False
 
-    def capabilities(self):
-        return {
-            ECODES.EV_KEY: [ECODES.KEY_A, ECODES.BTN_LEFT],
-            ECODES.EV_REL: [ECODES.REL_X, ECODES.REL_Y],
-        }
+    def capabilities(self, absinfo=True):
+        # The real evdev returns (code, AbsInfo) pairs for EV_ABS unless
+        # absinfo=False; the classifiers must ask for plain codes.
+        assert absinfo is False, "classifiers must call capabilities(absinfo=False)"
+        return self.caps
 
     def read_loop(self):
         return iter(self.events)
@@ -117,6 +143,60 @@ class MouseEventsTest(unittest.TestCase):
 
     def test_hybrid_keyboard_pointer_is_still_a_mouse(self):
         self.assertTrue(_is_mouse(Device()))
+
+    def test_touchpad_is_a_mouse_but_tablet_is_not(self):
+        self.assertTrue(_is_mouse(Device(caps=TOUCHPAD_CAPS)))
+        tablet = {
+            ECODES.EV_KEY: TOUCHPAD_CAPS[ECODES.EV_KEY] + [ECODES.BTN_TOOL_PEN],
+            ECODES.EV_ABS: [ECODES.ABS_X, ECODES.ABS_Y],
+        }
+        self.assertFalse(_is_mouse(Device(caps=tablet)))
+        keyboard = {ECODES.EV_KEY: [ECODES.KEY_A, ECODES.KEY_SPACE]}
+        self.assertFalse(_is_mouse(Device(caps=keyboard)))
+
+    def test_touchpad_motion_counts_within_strokes_only(self):
+        K, A = ECODES.EV_KEY, ECODES.EV_ABS
+        device = Device(
+            [
+                # One-finger stroke: 100 -> 130 -> 120 in X, 50 -> 70 in Y.
+                event(K, ECODES.BTN_TOUCH, 1),
+                event(K, ECODES.BTN_TOOL_FINGER, 1),
+                event(A, ECODES.ABS_X, 100),
+                event(A, ECODES.ABS_Y, 50),
+                event(A, ECODES.ABS_X, 130),
+                event(A, ECODES.ABS_Y, 70),
+                event(A, ECODES.ABS_X, 120),
+                # Lift, then touch down elsewhere: the jump is not movement.
+                event(K, ECODES.BTN_TOUCH, 0),
+                event(K, ECODES.BTN_TOOL_FINGER, 0),
+                event(K, ECODES.BTN_TOUCH, 1),
+                event(K, ECODES.BTN_TOOL_FINGER, 1),
+                event(A, ECODES.ABS_X, 900),
+                event(A, ECODES.ABS_X, 905),
+                # Second finger lands: two-finger motion is scrolling.
+                event(K, ECODES.BTN_TOOL_DOUBLETAP, 1),
+                event(K, ECODES.BTN_TOOL_FINGER, 0),
+                event(A, ECODES.ABS_Y, 300),
+                event(A, ECODES.ABS_Y, 340),
+                event(A, ECODES.ABS_X, 910),
+                event(A, ECODES.ABS_X, 916),
+                # Clickpad press.
+                event(K, ECODES.BTN_LEFT, 1),
+                event(K, ECODES.BTN_LEFT, 0),
+                # Hover (no finger tool down) is ignored.
+                event(K, ECODES.BTN_TOOL_DOUBLETAP, 0),
+                event(K, ECODES.BTN_TOUCH, 0),
+                event(A, ECODES.ABS_X, 0),
+                event(A, ECODES.ABS_X, 500),
+            ],
+            caps=TOUCHPAD_CAPS,
+        )
+        listener = EvdevMouseListener()
+        listener._read_events(device)
+        self.assertEqual(
+            listener.next_event(),
+            {"clicks": 1, "deltaX": 45, "deltaY": 20, "scrollX": 6, "scrollY": 40},
+        )
 
 
 class KeyboardEventsTest(unittest.TestCase):
