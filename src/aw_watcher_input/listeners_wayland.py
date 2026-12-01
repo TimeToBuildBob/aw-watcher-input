@@ -26,8 +26,9 @@ stop contributing input until the process restarted.
 """
 
 import logging
+import os
 import threading
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from aw_watcher_afk.listeners import EventFactory
 
@@ -91,6 +92,44 @@ def _is_mouse_button(evdev, code: int) -> bool:
     return evdev.ecodes.BTN_MOUSE <= code < evdev.ecodes.BTN_JOYSTICK
 
 
+def has_trackable_device() -> bool:
+    """Return True if any readable ``/dev/input`` node is a keyboard or pointer.
+
+    Readable alone is not enough: systemd's uaccess rules grant the seat user
+    access to gamepads and joysticks, which neither listener tracks, so a user
+    outside the ``input`` group can still see a non-empty device list.
+    """
+    import evdev
+
+    for path in evdev.list_devices():
+        try:
+            device = evdev.InputDevice(path)
+        except OSError:
+            continue
+        try:
+            if _is_keyboard(device) or _is_mouse(device):
+                return True
+        except OSError:
+            # Unplugged between open and the capabilities ioctl.
+            pass
+        finally:
+            device.close()
+    return False
+
+
+def _node_id(path: str) -> Optional[Tuple[int, int]]:
+    """Identify a device node without opening it (inode and ctime).
+
+    A replugged device gets a freshly created node, so the identity changes
+    even when the kernel reuses the ``eventN`` name.
+    """
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_ino, st.st_ctime_ns)
+
+
 class _EvdevListener(EventFactory):
     """Shared evdev plumbing: device discovery, reader threads, hotplug rescan.
 
@@ -106,6 +145,10 @@ class _EvdevListener(EventFactory):
         self.logger = logger.getChild(f"{self._kind}_wayland")
         self._threads: List[threading.Thread] = []
         self._devices: Dict[str, Any] = {}
+        # Nodes that did not match, so rescans skip them without reopening:
+        # opening an evdev node runs the driver's open hook, which resumes an
+        # autosuspended USB device.
+        self._rejected: Dict[str, Tuple[int, int]] = {}
         self._devices_lock = threading.Lock()
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
@@ -204,6 +247,9 @@ class _EvdevListener(EventFactory):
             with self._devices_lock:
                 if path in self._devices:
                     continue
+            node_id = _node_id(path)
+            if node_id is not None and self._rejected.get(path) == node_id:
+                continue
             try:
                 device = evdev.InputDevice(path)
             except (OSError, PermissionError):
@@ -212,9 +258,12 @@ class _EvdevListener(EventFactory):
                 matches = self._matches(device)
             except OSError:
                 # Unplugged between open and the capabilities ioctl.
-                matches = False
+                device.close()
+                continue
             if not matches:
                 device.close()
+                if node_id is not None:
+                    self._rejected[path] = node_id
                 continue
 
             thread = threading.Thread(

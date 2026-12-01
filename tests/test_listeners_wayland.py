@@ -44,6 +44,11 @@ HYBRID_CAPS = {
     ECODES.EV_KEY: [ECODES.KEY_A, ECODES.BTN_LEFT],
     ECODES.EV_REL: [ECODES.REL_X, ECODES.REL_Y],
 }
+KEYBOARD_CAPS = {ECODES.EV_KEY: [ECODES.KEY_A, ECODES.KEY_SPACE]}
+GAMEPAD_CAPS = {
+    ECODES.EV_KEY: [ECODES.BTN_JOYSTICK],
+    ECODES.EV_ABS: [ECODES.ABS_X, ECODES.ABS_Y],
+}
 TOUCHPAD_CAPS = {
     ECODES.EV_KEY: [
         ECODES.BTN_LEFT,
@@ -99,6 +104,7 @@ class FakeEvdev:
         self.ecodes = ECODES
         self.paths = list(paths)
         self.opened = {}
+        self.open_count = {}
 
     def list_devices(self):
         return list(self.paths)
@@ -106,6 +112,7 @@ class FakeEvdev:
     def InputDevice(self, path):
         if path not in self.opened:
             raise OSError(f"no such device: {path}")
+        self.open_count[path] = self.open_count.get(path, 0) + 1
         return self.opened[path]
 
 
@@ -297,6 +304,30 @@ class RescanTest(unittest.TestCase):
         self.assertEqual(listener._devices, {})
         self.assertTrue(gone.closed)
 
+    def test_rejected_node_is_not_reopened_until_replugged(self):
+        listener = EvdevKeyboardListener()
+        self.addCleanup(listener.stop)
+        path = "/dev/input/event1"
+        self.fake.opened[path] = Device(path=path, caps=GAMEPAD_CAPS)
+
+        node = {"id": (100, 1)}
+        with patch(
+            "aw_watcher_input.listeners_wayland._node_id",
+            side_effect=lambda p: node["id"],
+        ):
+            listener._scan(self.fake)
+            listener._scan(self.fake)
+            # Opening wakes autosuspended USB devices, so a rejected node is
+            # probed once, not on every rescan.
+            self.assertEqual(self.fake.open_count[path], 1)
+
+            # Replugging creates a new node at the same path: probe it again.
+            self.fake.opened[path] = IdleDevice(listener._stop_event, path)
+            node["id"] = (101, 2)
+            listener._scan(self.fake)
+        self.assertEqual(self.fake.open_count[path], 2)
+        self.assertEqual(sorted(listener._devices), [path])
+
 
 class CreateListenersTest(unittest.TestCase):
     """The factory must fall back to pynput when evdev cannot be imported."""
@@ -317,12 +348,32 @@ class CreateListenersTest(unittest.TestCase):
         from aw_watcher_input.main import _create_listeners
 
         fake = FakeEvdev(["/dev/input/event0"])
+        keyboard_device = Device(path="/dev/input/event0", caps=KEYBOARD_CAPS)
+        fake.opened["/dev/input/event0"] = keyboard_device
         with patch.dict(sys.modules, {"evdev": fake}):
             with patch.dict(os.environ, {"WAYLAND_DISPLAY": "wayland-0"}):
                 keyboard, mouse = _create_listeners()
 
         self.assertIsInstance(keyboard, EvdevKeyboardListener)
         self.assertIsInstance(mouse, EvdevMouseListener)
+        self.assertTrue(keyboard_device.closed)
+
+    def test_falls_back_to_pynput_when_only_a_gamepad_is_readable(self):
+        from aw_watcher_afk.listeners import KeyboardListener, MouseListener
+        from aw_watcher_input.main import _create_listeners
+
+        # uaccess grants the seat user gamepads without the 'input' group;
+        # evdev would then track nothing, so this must not select it.
+        fake = FakeEvdev(["/dev/input/event5"])
+        fake.opened["/dev/input/event5"] = Device(
+            path="/dev/input/event5", caps=GAMEPAD_CAPS
+        )
+        with patch.dict(sys.modules, {"evdev": fake}):
+            with patch.dict(os.environ, {"WAYLAND_DISPLAY": "wayland-0"}):
+                keyboard, mouse = _create_listeners()
+
+        self.assertIsInstance(keyboard, KeyboardListener)
+        self.assertIsInstance(mouse, MouseListener)
 
     def test_falls_back_to_pynput_when_no_device_is_readable(self):
         from aw_watcher_afk.listeners import KeyboardListener, MouseListener
