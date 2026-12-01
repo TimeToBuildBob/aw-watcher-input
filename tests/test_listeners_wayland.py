@@ -1,12 +1,17 @@
 """Exercise evdev event handling without hardware or the optional evdev package."""
 
+import os
 import sys
+import threading
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from aw_watcher_input.listeners_wayland import EvdevMouseListener, _is_mouse
-
+from aw_watcher_input.listeners_wayland import (
+    EvdevKeyboardListener,
+    EvdevMouseListener,
+    _is_mouse,
+)
 
 ECODES = SimpleNamespace(
     EV_KEY=1,
@@ -28,8 +33,10 @@ ECODES = SimpleNamespace(
 
 
 class Device:
-    def __init__(self, events=()):
+    def __init__(self, events=(), path="/dev/input/event0", name="test-device"):
         self.events = events
+        self.path = path
+        self.name = name
         self.closed = False
 
     def capabilities(self):
@@ -43,6 +50,37 @@ class Device:
 
     def close(self):
         self.closed = True
+
+
+class IdleDevice(Device):
+    """A device whose read_loop blocks until the listener is stopped."""
+
+    def __init__(self, stop_event, path, name="idle-device"):
+        super().__init__(path=path, name=name)
+        self._stop_event = stop_event
+
+    def read_loop(self):
+        while not self._stop_event.is_set():
+            self._stop_event.wait(0.05)
+        return
+        yield  # pragma: no cover - makes this a generator
+
+
+class FakeEvdev:
+    """Minimal stand-in for the evdev module, with a mutable device list."""
+
+    def __init__(self, paths):
+        self.ecodes = ECODES
+        self.paths = list(paths)
+        self.opened = {}
+
+    def list_devices(self):
+        return list(self.paths)
+
+    def InputDevice(self, path):
+        if path not in self.opened:
+            raise OSError(f"no such device: {path}")
+        return self.opened[path]
 
 
 def event(event_type, code, value):
@@ -79,3 +117,115 @@ class MouseEventsTest(unittest.TestCase):
 
     def test_hybrid_keyboard_pointer_is_still_a_mouse(self):
         self.assertTrue(_is_mouse(Device()))
+
+
+class KeyboardEventsTest(unittest.TestCase):
+    def setUp(self):
+        self.evdev = patch.dict(sys.modules, {"evdev": SimpleNamespace(ecodes=ECODES)})
+        self.evdev.start()
+        self.addCleanup(self.evdev.stop)
+
+    def test_mouse_buttons_are_not_counted_as_key_presses(self):
+        # Hybrid devices (e.g. a Logitech Unifying receiver) are read by both
+        # listeners, so the keyboard reader must not count BTN_* codes.
+        device = Device(
+            [
+                event(ECODES.EV_KEY, ECODES.KEY_A, 1),
+                event(ECODES.EV_KEY, ECODES.KEY_A, 0),
+                event(ECODES.EV_KEY, ECODES.KEY_A, 2),
+                event(ECODES.EV_KEY, ECODES.BTN_LEFT, 1),
+                event(ECODES.EV_KEY, ECODES.BTN_TASK, 1),
+                event(ECODES.EV_KEY, ECODES.KEY_LEFTCTRL, 1),
+            ]
+        )
+        listener = EvdevKeyboardListener()
+        listener._read_events(device)
+        # KEY_A and KEY_LEFTCTRL count; BTN_LEFT and BTN_TASK belong to the
+        # mouse reader, and the KEY_A repeat (value 2) is ignored.
+        self.assertEqual(listener.next_event(), {"presses": 2})
+        self.assertTrue(device.closed)
+
+
+class RescanTest(unittest.TestCase):
+    """A device that appears after start() must be picked up without a restart."""
+
+    def setUp(self):
+        self.fake = FakeEvdev(["/dev/input/event1"])
+        self.evdev = patch.dict(sys.modules, {"evdev": self.fake})
+        self.evdev.start()
+        self.addCleanup(self.evdev.stop)
+
+    def test_new_device_is_attached_on_rescan(self):
+        listener = EvdevKeyboardListener()
+        self.addCleanup(listener.stop)
+
+        self.fake.opened["/dev/input/event1"] = IdleDevice(
+            listener._stop_event, "/dev/input/event1"
+        )
+        listener._scan(self.fake)
+        self.assertEqual(sorted(listener._devices), ["/dev/input/event1"])
+
+        # A Bluetooth device reconnects as a new event node.
+        self.fake.opened["/dev/input/event9"] = IdleDevice(
+            listener._stop_event, "/dev/input/event9"
+        )
+        self.fake.paths.append("/dev/input/event9")
+
+        listener._scan(self.fake)
+        self.assertEqual(
+            sorted(listener._devices), ["/dev/input/event1", "/dev/input/event9"]
+        )
+
+        # Repeated scans must not attach a second reader to the same path.
+        listener._scan(self.fake)
+        self.assertEqual(len(listener._threads), 2)
+
+    def test_disconnected_device_is_forgotten_and_can_return(self):
+        listener = EvdevKeyboardListener()
+        self.addCleanup(listener.stop)
+
+        device = IdleDevice(listener._stop_event, "/dev/input/event1")
+        self.fake.opened["/dev/input/event1"] = device
+        listener._scan(self.fake)
+        self.assertEqual(sorted(listener._devices), ["/dev/input/event1"])
+
+        # The reader thread exits when the device goes away.
+        listener._stop_event.set()
+        for thread in list(listener._threads):
+            thread.join(timeout=2.0)
+        self.assertEqual(listener._devices, {})
+
+        # A reconnected node at the same path is attached again.
+        listener._stop_event.clear()
+        self.fake.opened["/dev/input/event1"] = IdleDevice(
+            listener._stop_event, "/dev/input/event1"
+        )
+        listener._scan(self.fake)
+        self.assertEqual(sorted(listener._devices), ["/dev/input/event1"])
+
+
+class CreateListenersTest(unittest.TestCase):
+    """The factory must fall back to pynput when evdev cannot be imported."""
+
+    def test_falls_back_to_pynput_when_evdev_missing(self):
+        from aw_watcher_afk.listeners import KeyboardListener, MouseListener
+        from aw_watcher_input.main import _create_listeners
+
+        # sys.modules[name] = None makes `import name` raise ImportError.
+        with patch.dict(sys.modules, {"evdev": None}):
+            with patch.dict(os.environ, {"WAYLAND_DISPLAY": "wayland-0"}):
+                keyboard, mouse = _create_listeners()
+
+        self.assertIsInstance(keyboard, KeyboardListener)
+        self.assertIsInstance(mouse, MouseListener)
+
+    def test_uses_evdev_listeners_on_wayland_when_available(self):
+        from aw_watcher_input.main import _create_listeners
+
+        fake = FakeEvdev([])
+        with patch.dict(sys.modules, {"evdev": fake}):
+            with patch.dict(os.environ, {"WAYLAND_DISPLAY": "wayland-0"}):
+                keyboard, mouse = _create_listeners()
+
+        self.assertIsInstance(keyboard, EvdevKeyboardListener)
+        self.assertIsInstance(mouse, EvdevMouseListener)

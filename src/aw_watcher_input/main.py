@@ -22,6 +22,12 @@ def _create_listeners() -> Tuple[EventFactory, EventFactory]:
     """
     if os.environ.get("WAYLAND_DISPLAY"):
         try:
+            # Import evdev here as well: listeners_wayland only imports it inside
+            # functions, so without this guard the import below succeeds on an
+            # install without the [wayland] extra and start() then silently
+            # tracks nothing instead of falling back to pynput.
+            import evdev  # noqa: F401
+
             from aw_watcher_input.listeners_wayland import (
                 EvdevKeyboardListener,
                 EvdevMouseListener,

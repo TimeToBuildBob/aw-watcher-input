@@ -6,15 +6,23 @@ when running under Wayland, where pynput cannot capture global input events.
 
 Requires the ``evdev`` package and read access to ``/dev/input/event*``
 devices — typically via membership in the ``input`` group.
+
+Devices are re-enumerated periodically: Bluetooth peripherals reconnect after
+idle or suspend, USB devices are replugged, and docking stations re-appear as
+new ``/dev/input/eventN`` nodes. Without a rescan those devices would silently
+stop contributing input until the process restarted.
 """
 
 import logging
 import threading
-from typing import Dict, List
+from typing import Any, Dict, List, Optional
 
 from aw_watcher_afk.listeners import EventFactory
 
 logger = logging.getLogger(__name__)
+
+#: How often to re-scan ``/dev/input`` for devices that appeared after start().
+RESCAN_INTERVAL = 5.0
 
 
 def _is_keyboard(device) -> bool:
@@ -50,76 +58,106 @@ def _is_mouse(device) -> bool:
     return evdev.ecodes.REL_X in axes and evdev.ecodes.REL_Y in axes
 
 
-class EvdevKeyboardListener(EventFactory):
-    """Keyboard listener using evdev — Wayland-compatible."""
+def _is_mouse_button(evdev, code: int) -> bool:
+    """Return True if *code* is a mouse button rather than a keyboard key."""
+    return evdev.ecodes.BTN_MOUSE <= code < evdev.ecodes.BTN_JOYSTICK
 
-    def __init__(self) -> None:
+
+class _EvdevListener(EventFactory):
+    """Shared evdev plumbing: device discovery, reader threads, hotplug rescan.
+
+    Subclasses provide ``_kind``, ``_matches()``, ``_reset_data()`` and
+    ``_read_events()``.
+    """
+
+    #: Label used in log messages and thread names ("keyboard"/"mouse").
+    _kind = "device"
+
+    def __init__(self, rescan_interval: float = RESCAN_INTERVAL) -> None:
         EventFactory.__init__(self)
-        self.logger = logger.getChild("keyboard_wayland")
+        self.logger = logger.getChild(f"{self._kind}_wayland")
         self._threads: List[threading.Thread] = []
-        self._devices: list = []
-        self._stop_event = threading.Event()
+        self._devices: Dict[str, Any] = {}
+        self._devices_lock = threading.Lock()
         self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._rescan_interval = rescan_interval
+        self._supervisor: Optional[threading.Thread] = None
 
-    def _reset_data(self) -> None:
-        self.event_data = {"presses": 0}
+    # -- subclass hooks ---------------------------------------------------
+
+    def _matches(self, device) -> bool:
+        raise NotImplementedError
+
+    def _read_events(self, device) -> None:
+        raise NotImplementedError
+
+    @staticmethod
+    def _evdev():
+        import evdev
+
+        return evdev
+
+    # -- lifecycle --------------------------------------------------------
 
     def start(self) -> None:
         try:
-            import evdev
+            evdev = self._evdev()
         except ImportError:
             self.logger.warning(
-                "evdev not installed; Wayland keyboard tracking unavailable. "
-                "Install it with: pip install evdev"
+                "evdev not installed; Wayland %s tracking unavailable. "
+                "Install it with: pip install evdev",
+                self._kind,
             )
             return
 
         self._stop_event.clear()
-        for path in evdev.list_devices():
-            try:
-                device = evdev.InputDevice(path)
-            except (OSError, PermissionError):
-                continue
-            if _is_keyboard(device):
-                self._devices.append(device)
-                t = threading.Thread(
-                    target=self._read_events,
-                    args=(device,),
-                    name=f"evdev-keyboard-{device.path}",
-                    daemon=True,
-                )
-                t.start()
-                self._threads.append(t)
-            else:
-                device.close()
+        self._scan(evdev)
 
         if self._devices:
             self.logger.info(
-                "Wayland keyboard listener started for %d device(s): %s",
+                "Wayland %s listener started for %d device(s): %s",
+                self._kind,
                 len(self._devices),
-                [d.name for d in self._devices],
+                [d.name for d in self._devices.values()],
             )
         else:
             self.logger.warning(
-                "No keyboard devices found in /dev/input/. "
-                "Ensure you are in the 'input' group: sudo usermod -aG input $USER"
+                "No %s devices found in /dev/input/. "
+                "Ensure you are in the 'input' group: sudo usermod -aG input $USER",
+                self._kind,
             )
+
+        self._supervisor = threading.Thread(
+            target=self._watch_devices,
+            name=f"evdev-{self._kind}-rescan",
+            daemon=True,
+        )
+        self._supervisor.start()
 
     def stop(self) -> None:
         self._stop_event.set()
-        for device in self._devices:
+        with self._devices_lock:
+            devices = list(self._devices.values())
+            self._devices.clear()
+        for device in devices:
             try:
                 device.close()
             except (OSError, IOError):
                 # Device already closed or yanked during shutdown.
                 pass
-        self._devices.clear()
-        for t in self._threads:
+        with self._devices_lock:
+            threads = list(self._threads)
+            self._threads.clear()
+        for t in threads:
             t.join(timeout=2.0)
-        self._threads.clear()
+        if self._supervisor is not None:
+            self._supervisor.join(timeout=2.0)
+            self._supervisor = None
 
     def is_alive(self) -> bool:
-        return any(t.is_alive() for t in self._threads)
+        with self._devices_lock:
+            return any(t.is_alive() for t in self._threads)
 
     def next_event(self) -> dict:
         with self._lock:
@@ -128,21 +166,91 @@ class EvdevKeyboardListener(EventFactory):
             self._reset_data()
         return data
 
+    # -- device discovery -------------------------------------------------
+
+    def _scan(self, evdev) -> None:
+        """Attach a reader thread to every matching device not already open."""
+        for path in evdev.list_devices():
+            if self._stop_event.is_set():
+                return
+            with self._devices_lock:
+                if path in self._devices:
+                    continue
+            try:
+                device = evdev.InputDevice(path)
+            except (OSError, PermissionError):
+                continue
+            if not self._matches(device):
+                device.close()
+                continue
+
+            thread = threading.Thread(
+                target=self._read_events,
+                args=(device,),
+                name=f"evdev-{self._kind}-{path}",
+                daemon=True,
+            )
+            with self._devices_lock:
+                # Another rescan may have attached this path meanwhile.
+                if path in self._devices:
+                    device.close()
+                    continue
+                self._devices[path] = device
+                self._threads.append(thread)
+            self.logger.debug("Attached %s device %s", self._kind, device.path)
+            thread.start()
+
+    def _watch_devices(self) -> None:
+        evdev = self._evdev()
+        while not self._stop_event.wait(self._rescan_interval):
+            try:
+                self._scan(evdev)
+            except (
+                Exception
+            ) as exc:  # noqa: BLE001 - a rescan must never kill the watcher
+                self.logger.debug("Device rescan failed: %s", exc)
+
+    def _detach(self, device) -> None:
+        """Forget a device whose reader thread has finished (disconnected)."""
+        current = threading.current_thread()
+        with self._devices_lock:
+            self._devices.pop(device.path, None)
+            self._threads = [t for t in self._threads if t is not current]
+
+
+class EvdevKeyboardListener(_EvdevListener):
+    """Keyboard listener using evdev — Wayland-compatible."""
+
+    _kind = "keyboard"
+
+    def _matches(self, device) -> bool:
+        return _is_keyboard(device)
+
+    def _reset_data(self) -> None:
+        self.event_data = {"presses": 0}
+
     def _read_events(self, device) -> None:
-        import evdev
+        evdev = self._evdev()
 
         try:
             for event in device.read_loop():
                 if self._stop_event.is_set():
                     break
-                # Only count key-press events (value == 1); ignore repeats (value == 2)
-                if event.type == evdev.ecodes.EV_KEY and event.value == 1:
+                # Only count key-press events (value == 1); ignore repeats (value == 2).
+                # Mouse buttons are excluded: hybrid devices are also read by the
+                # mouse listener, which counts them as clicks.
+                if (
+                    event.type == evdev.ecodes.EV_KEY
+                    and event.value == 1
+                    and not _is_mouse_button(evdev, event.code)
+                ):
                     with self._lock:
                         self.event_data["presses"] += 1
                     self.new_event.set()
         except (OSError, IOError):
             self.logger.debug("Keyboard device %s disconnected", device.path)
         finally:
+            self._detach(device)
             try:
                 device.close()
             except (OSError, IOError):
@@ -150,19 +258,16 @@ class EvdevKeyboardListener(EventFactory):
                 pass
 
 
-class EvdevMouseListener(EventFactory):
+class EvdevMouseListener(_EvdevListener):
     """Mouse/pointer listener using evdev — Wayland-compatible."""
 
-    def __init__(self) -> None:
-        EventFactory.__init__(self)
-        self.logger = logger.getChild("mouse_wayland")
-        self._threads: List[threading.Thread] = []
-        self._devices: list = []
-        self._stop_event = threading.Event()
-        self._lock = threading.Lock()
+    _kind = "mouse"
+
+    def _matches(self, device) -> bool:
+        return _is_mouse(device)
 
     def _reset_data(self) -> None:
-        self.event_data: Dict[str, int] = {
+        self.event_data = {
             "clicks": 0,
             "deltaX": 0,
             "deltaY": 0,
@@ -170,72 +275,8 @@ class EvdevMouseListener(EventFactory):
             "scrollY": 0,
         }
 
-    def start(self) -> None:
-        try:
-            import evdev
-        except ImportError:
-            self.logger.warning(
-                "evdev not installed; Wayland mouse tracking unavailable. "
-                "Install it with: pip install evdev"
-            )
-            return
-
-        self._stop_event.clear()
-        for path in evdev.list_devices():
-            try:
-                device = evdev.InputDevice(path)
-            except (OSError, PermissionError):
-                continue
-            if _is_mouse(device):
-                self._devices.append(device)
-                t = threading.Thread(
-                    target=self._read_events,
-                    args=(device,),
-                    name=f"evdev-mouse-{device.path}",
-                    daemon=True,
-                )
-                t.start()
-                self._threads.append(t)
-            else:
-                device.close()
-
-        if self._devices:
-            self.logger.info(
-                "Wayland mouse listener started for %d device(s): %s",
-                len(self._devices),
-                [d.name for d in self._devices],
-            )
-        else:
-            self.logger.warning(
-                "No mouse devices found in /dev/input/. "
-                "Ensure you are in the 'input' group: sudo usermod -aG input $USER"
-            )
-
-    def stop(self) -> None:
-        self._stop_event.set()
-        for device in self._devices:
-            try:
-                device.close()
-            except (OSError, IOError):
-                # Device already closed or yanked during shutdown.
-                pass
-        self._devices.clear()
-        for t in self._threads:
-            t.join(timeout=2.0)
-        self._threads.clear()
-
-    def is_alive(self) -> bool:
-        return any(t.is_alive() for t in self._threads)
-
-    def next_event(self) -> dict:
-        with self._lock:
-            self.new_event.clear()
-            data = dict(self.event_data)
-            self._reset_data()
-        return data
-
     def _read_events(self, device) -> None:
-        import evdev
+        evdev = self._evdev()
 
         try:
             for event in device.read_loop():
@@ -244,7 +285,7 @@ class EvdevMouseListener(EventFactory):
                 if (
                     event.type == evdev.ecodes.EV_KEY
                     and event.value == 1
-                    and evdev.ecodes.BTN_MOUSE <= event.code < evdev.ecodes.BTN_JOYSTICK
+                    and _is_mouse_button(evdev, event.code)
                 ):
                     # Only mouse buttons, not keyboard keys on hybrid devices.
                     with self._lock:
@@ -264,6 +305,7 @@ class EvdevMouseListener(EventFactory):
         except (OSError, IOError):
             self.logger.debug("Mouse device %s disconnected", device.path)
         finally:
+            self._detach(device)
             try:
                 device.close()
             except (OSError, IOError):
