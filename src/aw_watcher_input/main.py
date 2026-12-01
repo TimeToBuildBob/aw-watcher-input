@@ -26,18 +26,28 @@ def _create_listeners() -> Tuple[EventFactory, EventFactory]:
             # functions, so without this guard the import below succeeds on an
             # install without the [wayland] extra and start() then silently
             # tracks nothing instead of falling back to pynput.
-            import evdev  # noqa: F401
+            import evdev
 
             from aw_watcher_input.listeners_wayland import (
                 EvdevKeyboardListener,
                 EvdevMouseListener,
             )
-
-            logger.info("Wayland display detected — using evdev-based listeners")
-            return EvdevKeyboardListener(), EvdevMouseListener()
         except Exception as exc:
             logger.warning(
                 "Failed to load evdev listeners (%s); falling back to pynput", exc
+            )
+        else:
+            # list_devices() returns only nodes this process can open. Empty
+            # means no read access yet (typically not in the 'input' group, or
+            # the group change awaits a re-login), so evdev would count nothing
+            # while pynput still sees XWayland input.
+            if evdev.list_devices():
+                logger.info("Wayland display detected — using evdev-based listeners")
+                return EvdevKeyboardListener(), EvdevMouseListener()
+            logger.warning(
+                "No readable /dev/input devices; falling back to pynput. "
+                "For full Wayland tracking: sudo usermod -aG input $USER, "
+                "then log in again"
             )
     return KeyboardListener(), MouseListener()
 

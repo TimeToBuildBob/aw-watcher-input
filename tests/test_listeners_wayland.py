@@ -316,10 +316,24 @@ class CreateListenersTest(unittest.TestCase):
     def test_uses_evdev_listeners_on_wayland_when_available(self):
         from aw_watcher_input.main import _create_listeners
 
-        fake = FakeEvdev([])
+        fake = FakeEvdev(["/dev/input/event0"])
         with patch.dict(sys.modules, {"evdev": fake}):
             with patch.dict(os.environ, {"WAYLAND_DISPLAY": "wayland-0"}):
                 keyboard, mouse = _create_listeners()
 
         self.assertIsInstance(keyboard, EvdevKeyboardListener)
         self.assertIsInstance(mouse, EvdevMouseListener)
+
+    def test_falls_back_to_pynput_when_no_device_is_readable(self):
+        from aw_watcher_afk.listeners import KeyboardListener, MouseListener
+        from aw_watcher_input.main import _create_listeners
+
+        # evdev imports, but list_devices() hides nodes without read access,
+        # as for a user not (yet) in the 'input' group.
+        fake = FakeEvdev([])
+        with patch.dict(sys.modules, {"evdev": fake}):
+            with patch.dict(os.environ, {"WAYLAND_DISPLAY": "wayland-0"}):
+                keyboard, mouse = _create_listeners()
+
+        self.assertIsInstance(keyboard, KeyboardListener)
+        self.assertIsInstance(mouse, MouseListener)

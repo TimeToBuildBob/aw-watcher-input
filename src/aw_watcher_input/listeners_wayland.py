@@ -14,6 +14,11 @@ cursor position, so ``deltaX``/``deltaY`` are raw device units (mouse counts,
 touchpad coordinates) rather than on-screen pixels. Treat them as an activity
 magnitude, not a distance comparable across session types or devices.
 
+Input is counted per device, not per login session: ``/dev/input`` nodes
+belong to the seat, so with fast user switching, a greeter or a text VT, input
+from another user on the same seat is counted into this user's bucket while
+their session is inactive. Only counts are recorded, never key identities.
+
 Devices are re-enumerated periodically: Bluetooth peripherals reconnect after
 idle or suspend, USB devices are replugged, and docking stations re-appear as
 new ``/dev/input/eventN`` nodes. Without a rescan those devices would silently
