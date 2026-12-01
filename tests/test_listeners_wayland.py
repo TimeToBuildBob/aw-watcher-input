@@ -283,6 +283,20 @@ class RescanTest(unittest.TestCase):
         listener._scan(self.fake)
         self.assertEqual(sorted(listener._devices), ["/dev/input/event1"])
 
+    def test_device_unplugged_during_scan_is_skipped(self):
+        listener = EvdevKeyboardListener()
+        self.addCleanup(listener.stop)
+
+        class UnpluggedDevice(Device):
+            def capabilities(self, absinfo=True):
+                raise OSError(19, "No such device")
+
+        gone = UnpluggedDevice(path="/dev/input/event1")
+        self.fake.opened["/dev/input/event1"] = gone
+        listener._scan(self.fake)
+        self.assertEqual(listener._devices, {})
+        self.assertTrue(gone.closed)
+
 
 class CreateListenersTest(unittest.TestCase):
     """The factory must fall back to pynput when evdev cannot be imported."""

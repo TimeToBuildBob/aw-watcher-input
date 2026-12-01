@@ -203,7 +203,12 @@ class _EvdevListener(EventFactory):
                 device = evdev.InputDevice(path)
             except (OSError, PermissionError):
                 continue
-            if not self._matches(device):
+            try:
+                matches = self._matches(device)
+            except OSError:
+                # Unplugged between open and the capabilities ioctl.
+                matches = False
+            if not matches:
                 device.close()
                 continue
 
