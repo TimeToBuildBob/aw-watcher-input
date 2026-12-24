@@ -3,8 +3,9 @@ from datetime import datetime, timedelta, timezone
 
 from aw_transform.heartbeats import heartbeat_reduce
 
-from aw_watcher_input.main import POLL_TIME, build_event
+from aw_watcher_input.main import build_event
 
+POLL_TIME = 5
 TIMEOUT = POLL_TIME + 0.1
 T0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
 WINDOW = timedelta(seconds=POLL_TIME)
@@ -16,7 +17,7 @@ def build_windows(presses):
     for seq, count in enumerate(presses):
         start = T0 + seq * WINDOW
         event, _ = build_event(
-            start, start + WINDOW, {"presses": count}, {"clicks": 0}, seq
+            start, start + WINDOW, {"presses": count}, {"clicks": 0}, seq, POLL_TIME
         )
         events.append(event)
     return events
@@ -55,7 +56,7 @@ class TestHeartbeatMerge(unittest.TestCase):
 
     def test_idle_window_data_is_unchanged(self):
         event, pulsetime = build_event(
-            T0, T0 + WINDOW, {"presses": 0}, {"clicks": 0}, 1
+            T0, T0 + WINDOW, {"presses": 0}, {"clicks": 0}, 1, POLL_TIME
         )
 
         self.assertEqual(event.data, {"presses": 0, "clicks": 0})
@@ -63,10 +64,10 @@ class TestHeartbeatMerge(unittest.TestCase):
 
     def test_input_window_has_unique_data(self):
         first, pulsetime = build_event(
-            T0, T0 + WINDOW, {"presses": 1}, {"clicks": 0}, 1
+            T0, T0 + WINDOW, {"presses": 1}, {"clicks": 0}, 1, POLL_TIME
         )
         second, _ = build_event(
-            T0 + WINDOW, T0 + 2 * WINDOW, {"presses": 1}, {"clicks": 0}, 2
+            T0 + WINDOW, T0 + 2 * WINDOW, {"presses": 1}, {"clicks": 0}, 2, POLL_TIME
         )
 
         self.assertNotEqual(first.data, second.data)

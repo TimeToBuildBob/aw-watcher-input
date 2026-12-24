@@ -1,4 +1,5 @@
 import logging
+import math
 from datetime import datetime, timezone
 from time import sleep
 from typing import Dict, Optional, Tuple
@@ -8,9 +9,9 @@ import click
 from aw_core import Event
 from aw_watcher_afk.listeners import KeyboardListener, MouseListener
 
-logger = logging.getLogger(__name__)
+from aw_watcher_input.config import load_config, parse_duration
 
-POLL_TIME = 5
+logger = logging.getLogger(__name__)
 
 
 def build_event(
@@ -19,6 +20,7 @@ def build_event(
     keyboard_data: Dict[str, int],
     mouse_data: Dict[str, int],
     seq: int,
+    poll_time: float,
 ) -> Tuple[Event, float]:
     """Build the event for one poll window, and the pulsetime to send it with.
 
@@ -33,11 +35,21 @@ def build_event(
     """
     data = dict(**keyboard_data, **mouse_data)
     if all(count == 0 for count in data.values()):
-        pulsetime = POLL_TIME + 0.1
+        pulsetime = poll_time + 0.1
     else:
         data["seq"] = seq
         pulsetime = 0.0
     return Event(timestamp=last_run, duration=(now - last_run), data=data), pulsetime
+
+
+class Duration(click.ParamType):
+    name = "duration"
+
+    def convert(self, value, param, ctx):
+        try:
+            return parse_duration(value)
+        except ValueError as e:
+            self.fail(str(e), param, ctx)
 
 
 @click.command()
@@ -46,8 +58,28 @@ def build_event(
     "--port", default=None, type=int, help="Port of the aw-server to connect to."
 )
 @click.option("--testing", is_flag=True)
-def main(testing: bool, host: Optional[str], port: Optional[int]):
-    logging.basicConfig(level=logging.INFO)
+@click.option("--verbose", is_flag=True, help="Log every event.")
+@click.option(
+    "--poll-time",
+    default=None,
+    type=Duration(),
+    help="Time between events, e.g. 5, 30s, 2m or 1h. Defaults to poll_time in the config file (5).",
+)
+def main(
+    testing: bool,
+    host: Optional[str],
+    port: Optional[int],
+    verbose: bool,
+    poll_time: Optional[float],
+):
+    logging.basicConfig(level=logging.DEBUG if verbose else logging.INFO)
+    if poll_time is None:
+        try:
+            poll_time = parse_duration(load_config(testing)["poll_time"])
+        except ValueError as err:
+            raise click.BadParameter(f"poll_time in the config file: {err}")
+    if not math.isfinite(poll_time) or poll_time <= 0:
+        raise click.BadParameter("poll_time must be a finite number greater than 0")
     logger.info("Starting watcher...")
     client = aw_client.ActivityWatchClient(
         "aw-watcher-input", testing=testing, host=host, port=port
@@ -72,9 +104,9 @@ def main(testing: bool, host: Optional[str], port: Optional[int]):
         last_run = now
 
         # we want to ensure that the polling happens with a predictable cadence
-        time_to_sleep = POLL_TIME - datetime.now().timestamp() % POLL_TIME
+        time_to_sleep = poll_time - datetime.now().timestamp() % poll_time
         # ensure that the sleep time is between 0 and poll_time (if system time is changed, this might be negative)
-        time_to_sleep = max(min(time_to_sleep, POLL_TIME), 0)
+        time_to_sleep = max(min(time_to_sleep, poll_time), 0)
         sleep(time_to_sleep)
 
         now = datetime.now(tz=timezone.utc)
@@ -86,11 +118,13 @@ def main(testing: bool, host: Optional[str], port: Optional[int]):
         keyboard_data = keyboard.next_event()
         mouse_data = mouse.next_event()
         seq += 1
-        e, pulsetime = build_event(last_run, now, keyboard_data, mouse_data, seq)
+        e, pulsetime = build_event(
+            last_run, now, keyboard_data, mouse_data, seq, poll_time
+        )
 
         if pulsetime > 0:
-            logger.info("No new input")
+            logger.debug("No new input")
         else:
-            logger.info(f"New input: {e}")
+            logger.debug(f"New input: {e}")
 
         client.heartbeat(bucket_name, e, pulsetime=pulsetime, queued=True)
