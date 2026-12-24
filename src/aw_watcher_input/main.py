@@ -2,7 +2,7 @@ import logging
 import math
 from datetime import datetime, timezone
 from time import sleep
-from typing import Optional
+from typing import Dict, Optional, Tuple
 
 import aw_client
 import click
@@ -12,6 +12,34 @@ from aw_watcher_afk.listeners import KeyboardListener, MouseListener
 from aw_watcher_input.config import load_config, parse_duration
 
 logger = logging.getLogger(__name__)
+
+
+def build_event(
+    last_run: datetime,
+    now: datetime,
+    keyboard_data: Dict[str, int],
+    mouse_data: Dict[str, int],
+    seq: int,
+    poll_time: float,
+) -> Tuple[Event, float]:
+    """Build the event for one poll window, and the pulsetime to send it with.
+
+    Idle windows (all-zero counts) carry identical data and are sent as
+    heartbeats that merge into one long event.
+
+    Input windows are independent measurements: two consecutive windows can
+    have the same counts, and heartbeat merging would fold them into a single
+    event that keeps only one window's counts (#48). Merging only happens for
+    events with identical data, so every input window is tagged with its own
+    sequence number, which makes its data unique.
+    """
+    data = dict(**keyboard_data, **mouse_data)
+    if all(count == 0 for count in data.values()):
+        pulsetime = poll_time + 0.1
+    else:
+        data["seq"] = seq
+        pulsetime = 0.0
+    return Event(timestamp=last_run, duration=(now - last_run), data=data), pulsetime
 
 
 class Duration(click.ParamType):
@@ -30,6 +58,7 @@ class Duration(click.ParamType):
     "--port", default=None, type=int, help="Port of the aw-server to connect to."
 )
 @click.option("--testing", is_flag=True)
+@click.option("--verbose", is_flag=True, help="Log every event.")
 @click.option(
     "--poll-time",
     default=None,
@@ -37,9 +66,13 @@ class Duration(click.ParamType):
     help="Time between events, e.g. 5, 30s, 2m or 1h. Defaults to poll_time in the config file (5).",
 )
 def main(
-    testing: bool, host: Optional[str], port: Optional[int], poll_time: Optional[float]
+    testing: bool,
+    host: Optional[str],
+    port: Optional[int],
+    verbose: bool,
+    poll_time: Optional[float],
 ):
-    logging.basicConfig(level=logging.INFO)
+    logging.basicConfig(level=logging.DEBUG if verbose else logging.INFO)
     if poll_time is None:
         try:
             poll_time = parse_duration(load_config(testing)["poll_time"])
@@ -65,6 +98,7 @@ def main(
     mouse.start()
 
     now = datetime.now(tz=timezone.utc)
+    seq = 0
 
     while True:
         last_run = now
@@ -83,14 +117,14 @@ def main(
         # FIXME: Counts both keyup and keydown
         keyboard_data = keyboard.next_event()
         mouse_data = mouse.next_event()
-        merged_data = dict(**keyboard_data, **mouse_data)
-        e = Event(timestamp=last_run, duration=(now - last_run), data=merged_data)
+        seq += 1
+        e, pulsetime = build_event(
+            last_run, now, keyboard_data, mouse_data, seq, poll_time
+        )
 
-        pulsetime = 0.0
-        if all(map(lambda v: v == 0, merged_data.values())):
-            pulsetime = poll_time + 0.1
-            logger.info("No new input")
+        if pulsetime > 0:
+            logger.debug("No new input")
         else:
-            logger.info(f"New input: {e}")
+            logger.debug(f"New input: {e}")
 
         client.heartbeat(bucket_name, e, pulsetime=pulsetime, queued=True)
