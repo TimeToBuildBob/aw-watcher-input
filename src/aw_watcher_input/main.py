@@ -1,5 +1,6 @@
 import logging
 import math
+import os
 from datetime import datetime, timezone
 from time import sleep
 from typing import Dict, Optional, Tuple
@@ -7,7 +8,7 @@ from typing import Dict, Optional, Tuple
 import aw_client
 import click
 from aw_core import Event
-from aw_watcher_afk.listeners import KeyboardListener, MouseListener
+from aw_watcher_afk.listeners import EventFactory, KeyboardListener, MouseListener
 
 from aw_watcher_input.config import load_config, parse_duration
 
@@ -52,6 +53,49 @@ class Duration(click.ParamType):
             self.fail(str(e), param, ctx)
 
 
+def _create_listeners() -> Tuple[EventFactory, EventFactory]:
+    """Return (keyboard, mouse) listeners appropriate for the current session.
+
+    On Wayland (WAYLAND_DISPLAY is set) the pynput-based listeners cannot
+    capture global input events, so evdev-based alternatives are used instead.
+    They require read access to /dev/input/event* — typically via the 'input'
+    group (``sudo usermod -aG input $USER``).
+    """
+    if os.environ.get("WAYLAND_DISPLAY"):
+        try:
+            # Import evdev here as well: listeners_wayland only imports it inside
+            # functions, so without this guard the import below succeeds on an
+            # install without evdev (pynput brings it on Linux, but a build may
+            # leave it out) and start() then silently tracks nothing instead of
+            # falling back to pynput.
+            import evdev  # noqa: F401
+
+            from aw_watcher_input.listeners_wayland import (
+                EvdevKeyboardListener,
+                EvdevMouseListener,
+                has_trackable_device,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Failed to load evdev listeners (%s); falling back to pynput", exc
+            )
+        else:
+            # Only nodes this process can open count, and a readable gamepad
+            # is not enough. No readable keyboard or pointer means no read
+            # access yet (typically not in the 'input' group, or the group
+            # change awaits a re-login), so evdev would count nothing while
+            # pynput still sees XWayland input.
+            if has_trackable_device():
+                logger.info("Wayland display detected — using evdev-based listeners")
+                return EvdevKeyboardListener(), EvdevMouseListener()
+            logger.warning(
+                "No readable /dev/input devices; falling back to pynput. "
+                "For full Wayland tracking: sudo usermod -aG input $USER, "
+                "then log in again (see 'Wayland' in the README)"
+            )
+    return KeyboardListener(), MouseListener()
+
+
 @click.command()
 @click.option("--host", default=None, help="Hostname of the aw-server to connect to.")
 @click.option(
@@ -92,9 +136,8 @@ def main(
     client.create_bucket(bucket_name, eventtype, queued=True)
     client.connect()
 
-    keyboard = KeyboardListener()
+    keyboard, mouse = _create_listeners()
     keyboard.start()
-    mouse = MouseListener()
     mouse.start()
 
     now = datetime.now(tz=timezone.utc)

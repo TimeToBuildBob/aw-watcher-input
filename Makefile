@@ -6,6 +6,7 @@ build:
 test:
 	poetry run python -m unittest discover -s tests -v
 	poetry run aw-watcher-input --help  # Ensures that it at least starts
+	poetry run python -m unittest discover -s tests -v
 	make typecheck
 
 typecheck:

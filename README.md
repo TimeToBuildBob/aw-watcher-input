@@ -22,6 +22,24 @@ The watcher sends one event every `poll_time` seconds (default 5). Plain numbers
 We might eventually create binary builds (like the ones bundled with ActivityWatch for aw-watcher-afk and aw-watcher-window) to make it easier to get this watcher up and running, but it's still a bit too early for that.
 
 
+## Wayland
+
+On Wayland, programs cannot see global keyboard and mouse input, so the usual listeners count nothing. When `WAYLAND_DISPLAY` is set, aw-watcher-input instead reads the input devices in `/dev/input/event*` directly (with evdev), which needs read access to them:
+
+```sh
+sudo usermod -aG input $USER   # then log out and in again
+```
+
+Be aware of what this allows: every program you run can then read all your keyboard and mouse input, including which keys you press. aw-watcher-input itself only counts presses, clicks and movement.
+
+If no keyboard or pointer device is readable, aw-watcher-input logs a warning and falls back to the usual listeners, which only see XWayland windows.
+
+To undo it, remove yourself from the group and log in again:
+
+```sh
+sudo gpasswd -d $USER input
+```
+
 ## Custom visualization
 
 This watcher ships with an **experimental** custom visualization which needs special configuration. 
