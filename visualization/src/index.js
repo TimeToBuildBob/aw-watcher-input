@@ -1,4 +1,8 @@
 const aw_client = require("aw-client");
+// Browserify doesn't understand the "exports" field in chart.js's package.json,
+// so require the UMD build directly.
+const Chart = require("chart.js/dist/chart.umd.js");
+const { binEvents } = require("./bins");
 
 const url = new URL(window.location.href); // www.test.com/?filename=test
 
@@ -36,8 +40,21 @@ function resolveActualTheme(themePreference) {
   return "light";
 }
 
+let chart;
+let chartEvents;
+
 function applyTheme(actualTheme) {
   document.documentElement.dataset.theme = actualTheme;
+
+  // Letters and grid lines of the chart (light: the defaults of Chart.js)
+  const dark = actualTheme === "dark";
+  Chart.defaults.color = dark ? "#e4e9f2" : "#666";
+  Chart.defaults.borderColor = dark ? "rgba(228, 233, 242, 0.15)" : "rgba(0, 0, 0, 0.1)";
+  // A chart keeps the colours it was made with, so make a new one
+  if (chart) {
+    chart.destroy();
+    renderChart(chartEvents);
+  }
 }
 
 function applyCurrentTheme() {
@@ -90,6 +107,30 @@ const aw = new aw_client.AWClient("aw-watcher-input", {
   baseURL: url.origin,
 });
 
+function renderChart(events) {
+  chartEvents = events;
+  const { labels, presses, clicks } = binEvents(events, start, end);
+  chart = new Chart(document.getElementById("chart"), {
+    type: "bar",
+    data: {
+      labels: labels,
+      datasets: [
+        { label: "Key presses", data: presses, backgroundColor: "#4e79a7" },
+        { label: "Mouse clicks", data: clicks, backgroundColor: "#f28e2b" },
+      ],
+    },
+    options: {
+      responsive: true,
+      maintainAspectRatio: false,
+      animation: false,
+      interaction: { mode: "index", intersect: false },
+      scales: {
+        y: { beginAtZero: true, ticks: { precision: 0 } },
+      },
+    },
+  });
+}
+
 function load() {
   applyCurrentTheme();
   installThemeSync();
@@ -110,10 +151,11 @@ function load() {
     })
     .then((events) => {
       console.debug(events);
-      const presses = events.map((e) => e.data.presses).reduce(add, 0);
-      const clicks = events.map((e) => e.data.clicks).reduce(add, 0);
+      const presses = events.map((e) => e.data.presses || 0).reduce(add, 0);
+      const clicks = events.map((e) => e.data.clicks || 0).reduce(add, 0);
       pressesEl.append(presses);
       clicksEl.append(clicks);
+      renderChart(events);
     })
     .catch((msg) => statusEl.append(msg));
 }
