@@ -1,7 +1,11 @@
+.PHONY: build clean
 
 build: dist/index.html dist/bundle.js
 
-dist/bundle.js: src/index.js
+clean:
+	rm -r dist
+
+dist/bundle.js: src/index.js src/bins.js
 	browserify $< -o $@
 
 dist/index.html: src/index.pug

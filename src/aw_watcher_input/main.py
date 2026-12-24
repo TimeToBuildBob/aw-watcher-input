@@ -1,10 +1,10 @@
-from time import sleep
-from datetime import datetime, timezone
 import logging
-
-import click
+from datetime import datetime, timezone
+from time import sleep
+from typing import Optional
 
 import aw_client
+import click
 from aw_core import Event
 from aw_watcher_afk.listeners import KeyboardListener, MouseListener
 
@@ -12,22 +12,26 @@ logger = logging.getLogger(__name__)
 
 
 @click.command()
+@click.option("--host", default=None, help="Hostname of the aw-server to connect to.")
+@click.option(
+    "--port", default=None, type=int, help="Port of the aw-server to connect to."
+)
 @click.option("--testing", is_flag=True)
-@click.option("--debug", is_flag=True)
-def main(testing: bool, debug:bool):
-    if debug:
-        logging.basicConfig(level=logging.DEBUG)
-    else:
-        logging.basicConfig(level=logging.INFO)
+@click.option("--verbose", is_flag=True, help="Log every event.")
+def main(testing: bool, host: Optional[str], port: Optional[int], verbose: bool):
+    logging.basicConfig(level=logging.DEBUG if verbose else logging.INFO)
     logger.info("Starting watcher...")
-    client = aw_client.ActivityWatchClient("aw-watcher-input", testing=testing)
-    client.connect()
+    client = aw_client.ActivityWatchClient(
+        "aw-watcher-input", testing=testing, host=host, port=port
+    )
 
-    # Create bucjet
+    # Register before connecting: the queue creates the bucket and retries
+    # delivery even if the server is still starting (e.g. during a slow boot).
     bucket_name = "{}_{}".format(client.client_name, client.client_hostname)
     eventtype = "os.hid.input"
-    client.create_bucket(bucket_name, eventtype, queued=False)
-    poll_time = 1
+    client.create_bucket(bucket_name, eventtype, queued=True)
+    client.connect()
+    poll_time = 5
 
     keyboard = KeyboardListener()
     keyboard.start()
@@ -38,7 +42,13 @@ def main(testing: bool, debug:bool):
 
     while True:
         last_run = now
-        sleep(poll_time)
+
+        # we want to ensure that the polling happens with a predictable cadence
+        time_to_sleep = poll_time - datetime.now().timestamp() % poll_time
+        # ensure that the sleep time is between 0 and poll_time (if system time is changed, this might be negative)
+        time_to_sleep = max(min(time_to_sleep, poll_time), 0)
+        sleep(time_to_sleep)
+
         now = datetime.now(tz=timezone.utc)
 
         # If input:    Send a heartbeat with data, ensure the span is correctly set, and don't use pulsetime.
