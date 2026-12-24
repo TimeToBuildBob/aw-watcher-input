@@ -189,6 +189,12 @@ class MouseEventsTest(unittest.TestCase):
                 event(A, ECODES.ABS_Y, 340),
                 event(A, ECODES.ABS_X, 910),
                 event(A, ECODES.ABS_X, 916),
+                # A third finger lands: a desktop gesture, not scrolling.
+                event(K, ECODES.BTN_TOOL_TRIPLETAP, 1),
+                event(K, ECODES.BTN_TOOL_DOUBLETAP, 0),
+                event(A, ECODES.ABS_X, 100),
+                event(A, ECODES.ABS_X, 400),
+                event(K, ECODES.BTN_TOOL_TRIPLETAP, 0),
                 # Clickpad press.
                 event(K, ECODES.BTN_LEFT, 1),
                 event(K, ECODES.BTN_LEFT, 0),

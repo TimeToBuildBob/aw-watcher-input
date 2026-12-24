@@ -194,12 +194,15 @@ class _EvdevListener(EventFactory):
         self._stop_event.clear()
         self._scan(evdev)
 
-        if self._devices:
+        # Snapshot: a reader thread may detach its device at any time.
+        with self._devices_lock:
+            names = [d.name for d in self._devices.values()]
+        if names:
             self.logger.info(
                 "Wayland %s listener started for %d device(s): %s",
                 self._kind,
-                len(self._devices),
-                [d.name for d in self._devices.values()],
+                len(names),
+                names,
             )
         else:
             self.logger.warning(
@@ -422,11 +425,12 @@ class EvdevMouseListener(_EvdevListener):
                 elif event.type == ecodes.EV_ABS and event.code in last_abs:
                     previous = last_abs[event.code]
                     last_abs[event.code] = event.value
-                    if previous is None or fingers == 0 or not touching:
+                    # Three and more fingers are desktop gestures, not scrolling.
+                    if previous is None or fingers not in (1, 2) or not touching:
                         continue
                     # Two-finger motion is scrolling on a touchpad.
                     axis = "X" if event.code == ecodes.ABS_X else "Y"
-                    field = f"scroll{axis}" if fingers >= 2 else f"delta{axis}"
+                    field = f"scroll{axis}" if fingers == 2 else f"delta{axis}"
                     with self._lock:
                         self.event_data[field] += abs(event.value - previous)
                     self.new_event.set()
