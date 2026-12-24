@@ -92,6 +92,15 @@ def _is_mouse_button(evdev, code: int) -> bool:
     return evdev.ecodes.BTN_MOUSE <= code < evdev.ecodes.BTN_JOYSTICK
 
 
+def _is_button(evdev, code: int) -> bool:
+    """Return True if *code* is any button: mouse, touch, tool, gamepad, etc.
+
+    Keyboard covers and combo receivers can report touch and tool buttons on
+    the same node as their keys, so these must not count as key presses.
+    """
+    return evdev.ecodes.BTN_MISC <= code < evdev.ecodes.KEY_OK
+
+
 def has_trackable_device() -> bool:
     """Return True if any readable ``/dev/input`` node is a keyboard or pointer.
 
@@ -319,12 +328,12 @@ class EvdevKeyboardListener(_EvdevListener):
                 if self._stop_event.is_set():
                     break
                 # Only count key-press events (value == 1); ignore repeats (value == 2).
-                # Mouse buttons are excluded: hybrid devices are also read by the
-                # mouse listener, which counts them as clicks.
+                # Buttons are excluded: hybrid devices are also read by the
+                # mouse listener, which counts mouse buttons as clicks.
                 if (
                     event.type == evdev.ecodes.EV_KEY
                     and event.value == 1
-                    and not _is_mouse_button(evdev, event.code)
+                    and not _is_button(evdev, event.code)
                 ):
                     with self._lock:
                         self.event_data["presses"] += 1
@@ -363,9 +372,11 @@ class EvdevMouseListener(_EvdevListener):
         # Touchpads report absolute finger positions. Movement is the change
         # between consecutive positions while the same finger set stays down;
         # a touch, lift or finger-count change starts a new stroke, so the
-        # jump between strokes is not counted as movement.
+        # jump between strokes is not counted as movement. Some touchpads also
+        # report positions of a hovering finger, so movement needs BTN_TOUCH.
         last_abs: Dict[int, Optional[int]] = {ecodes.ABS_X: None, ecodes.ABS_Y: None}
         fingers = 0
+        touching = False
         tool_fingers = {
             ecodes.BTN_TOOL_FINGER: 1,
             ecodes.BTN_TOOL_DOUBLETAP: 2,
@@ -384,6 +395,7 @@ class EvdevMouseListener(_EvdevListener):
                         fingers = 0
                     last_abs = dict.fromkeys(last_abs)
                 elif event.type == ecodes.EV_KEY and event.code == ecodes.BTN_TOUCH:
+                    touching = event.value != 0
                     last_abs = dict.fromkeys(last_abs)
                 elif (
                     event.type == ecodes.EV_KEY
@@ -410,7 +422,7 @@ class EvdevMouseListener(_EvdevListener):
                 elif event.type == ecodes.EV_ABS and event.code in last_abs:
                     previous = last_abs[event.code]
                     last_abs[event.code] = event.value
-                    if previous is None or fingers == 0:
+                    if previous is None or fingers == 0 or not touching:
                         continue
                     # Two-finger motion is scrolling on a touchpad.
                     axis = "X" if event.code == ecodes.ABS_X else "Y"

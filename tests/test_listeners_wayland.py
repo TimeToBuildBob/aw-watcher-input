@@ -21,6 +21,8 @@ ECODES = SimpleNamespace(
     KEY_SPACE=57,
     KEY_ENTER=28,
     KEY_LEFTCTRL=29,
+    BTN_MISC=256,
+    KEY_OK=352,
     BTN_MOUSE=272,
     BTN_LEFT=272,
     BTN_TASK=279,
@@ -195,6 +197,10 @@ class MouseEventsTest(unittest.TestCase):
                 event(K, ECODES.BTN_TOUCH, 0),
                 event(A, ECODES.ABS_X, 0),
                 event(A, ECODES.ABS_X, 500),
+                # A hover-capable pad keeps the finger tool down without contact.
+                event(K, ECODES.BTN_TOOL_FINGER, 1),
+                event(A, ECODES.ABS_X, 600),
+                event(A, ECODES.ABS_X, 700),
             ],
             caps=TOUCHPAD_CAPS,
         )
@@ -223,12 +229,15 @@ class KeyboardEventsTest(unittest.TestCase):
                 event(ECODES.EV_KEY, ECODES.BTN_LEFT, 1),
                 event(ECODES.EV_KEY, ECODES.BTN_TASK, 1),
                 event(ECODES.EV_KEY, ECODES.KEY_LEFTCTRL, 1),
+                # A combo node's touchpad reports touch and tool buttons.
+                event(ECODES.EV_KEY, ECODES.BTN_TOUCH, 1),
+                event(ECODES.EV_KEY, ECODES.BTN_TOOL_FINGER, 1),
             ]
         )
         listener = EvdevKeyboardListener()
         listener._read_events(device)
-        # KEY_A and KEY_LEFTCTRL count; BTN_LEFT and BTN_TASK belong to the
-        # mouse reader, and the KEY_A repeat (value 2) is ignored.
+        # KEY_A and KEY_LEFTCTRL count; buttons do not, and the KEY_A repeat
+        # (value 2) is ignored.
         self.assertEqual(listener.next_event(), {"presses": 2})
         self.assertTrue(device.closed)
 
