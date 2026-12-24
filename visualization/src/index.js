@@ -11,6 +11,83 @@ function add(accumulator, a) {
   return accumulator + a;
 }
 
+const VALID_THEMES = ["light", "dark", "auto"];
+
+function normalizeTheme(theme) {
+  return VALID_THEMES.includes(theme) ? theme : null;
+}
+
+function getStoredThemePreference() {
+  try {
+    return normalizeTheme(localStorage.getItem("theme"));
+  } catch (_err) {
+    return null;
+  }
+}
+
+function resolveThemePreference() {
+  return getStoredThemePreference() || "auto";
+}
+
+function resolveActualTheme(themePreference) {
+  if (themePreference === "light" || themePreference === "dark") {
+    return themePreference;
+  }
+
+  if (window.matchMedia) {
+    return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  }
+  return "light";
+}
+
+let chart;
+let chartEvents;
+
+function applyTheme(actualTheme) {
+  document.documentElement.dataset.theme = actualTheme;
+
+  // Letters and grid lines of the chart (light: the defaults of Chart.js)
+  const dark = actualTheme === "dark";
+  Chart.defaults.color = dark ? "#e4e9f2" : "#666";
+  Chart.defaults.borderColor = dark ? "rgba(228, 233, 242, 0.15)" : "rgba(0, 0, 0, 0.1)";
+  // A chart keeps the colours it was made with, so make a new one
+  if (chart) {
+    chart.destroy();
+    renderChart(chartEvents);
+  }
+}
+
+function applyCurrentTheme() {
+  const themePreference = resolveThemePreference();
+  const actualTheme = resolveActualTheme(themePreference);
+  applyTheme(actualTheme);
+}
+
+function installThemeSync() {
+  window.addEventListener("storage", (event) => {
+    if (event.key === "theme") {
+      applyCurrentTheme();
+    }
+  });
+
+  if (!window.matchMedia) {
+    return;
+  }
+
+  const mediaQuery = window.matchMedia("(prefers-color-scheme: dark)");
+  const onSystemThemeChange = () => {
+    if (resolveThemePreference() === "auto") {
+      applyCurrentTheme();
+    }
+  };
+
+  if (mediaQuery.addEventListener) {
+    mediaQuery.addEventListener("change", onSystemThemeChange);
+  } else if (mediaQuery.addListener) {
+    mediaQuery.addListener(onSystemThemeChange);
+  }
+}
+
 // TODO: Avoid testing-port assumption
 const testing = url.port != 5600;
 
@@ -31,8 +108,9 @@ const aw = new aw_client.AWClient("aw-watcher-input", {
 });
 
 function renderChart(events) {
+  chartEvents = events;
   const { labels, presses, clicks } = binEvents(events, start, end);
-  new Chart(document.getElementById("chart"), {
+  chart = new Chart(document.getElementById("chart"), {
     type: "bar",
     data: {
       labels: labels,
@@ -54,6 +132,9 @@ function renderChart(events) {
 }
 
 function load() {
+  applyCurrentTheme();
+  installThemeSync();
+
   const statusEl = document.getElementById("status");
   const pressesEl = document.getElementById("presses");
   const clicksEl = document.getElementById("clicks");
