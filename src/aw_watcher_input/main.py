@@ -1,4 +1,5 @@
 import logging
+import math
 from datetime import datetime, timezone
 from time import sleep
 from typing import Optional
@@ -8,7 +9,19 @@ import click
 from aw_core import Event
 from aw_watcher_afk.listeners import KeyboardListener, MouseListener
 
+from aw_watcher_input.config import load_config, parse_duration
+
 logger = logging.getLogger(__name__)
+
+
+class Duration(click.ParamType):
+    name = "duration"
+
+    def convert(self, value, param, ctx):
+        try:
+            return parse_duration(value)
+        except ValueError as e:
+            self.fail(str(e), param, ctx)
 
 
 @click.command()
@@ -18,8 +31,27 @@ logger = logging.getLogger(__name__)
 )
 @click.option("--testing", is_flag=True)
 @click.option("--verbose", is_flag=True, help="Log every event.")
-def main(testing: bool, host: Optional[str], port: Optional[int], verbose: bool):
+@click.option(
+    "--poll-time",
+    default=None,
+    type=Duration(),
+    help="Time between events, e.g. 5, 30s, 2m or 1h. Defaults to poll_time in the config file (5).",
+)
+def main(
+    testing: bool,
+    host: Optional[str],
+    port: Optional[int],
+    verbose: bool,
+    poll_time: Optional[float],
+):
     logging.basicConfig(level=logging.DEBUG if verbose else logging.INFO)
+    if poll_time is None:
+        try:
+            poll_time = parse_duration(load_config(testing)["poll_time"])
+        except ValueError as err:
+            raise click.BadParameter(f"poll_time in the config file: {err}")
+    if not math.isfinite(poll_time) or poll_time <= 0:
+        raise click.BadParameter("poll_time must be a finite number greater than 0")
     logger.info("Starting watcher...")
     client = aw_client.ActivityWatchClient(
         "aw-watcher-input", testing=testing, host=host, port=port
@@ -31,7 +63,6 @@ def main(testing: bool, host: Optional[str], port: Optional[int], verbose: bool)
     eventtype = "os.hid.input"
     client.create_bucket(bucket_name, eventtype, queued=True)
     client.connect()
-    poll_time = 5
 
     keyboard = KeyboardListener()
     keyboard.start()
