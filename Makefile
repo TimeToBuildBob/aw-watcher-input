@@ -11,7 +11,6 @@ typecheck:
 	poetry run mypy src/aw_watcher_input --ignore-missing-imports
 
 build-vis:
-	#npm install -g pug-cli browserify
 	cd visualization && make build
 
 package:

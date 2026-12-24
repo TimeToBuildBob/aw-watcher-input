@@ -30,9 +30,8 @@ First, you need to build it, which you can do by:
 
 ```sh
 cd visualization/
-npm install -g pug-cli browserify  # might need sudo
 npm install
-make build
+npm run build
 ```
 
 You can then configure aw-server or aw-server-rust to host the custom visualization.
