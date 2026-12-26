@@ -23,17 +23,24 @@ logger = logging.getLogger(__name__)
 MAX_WINDOW_DELAY = 5.0
 
 
-def window_start(last_run: datetime, now: datetime, slept: float) -> datetime:
-    """Start of the poll window that ends now.
+def window_bounds(
+    last_run: datetime, now: datetime, slept: float
+) -> Tuple[datetime, datetime]:
+    """Start and end of the poll window that is over now.
 
-    Windows are contiguous, so normally that is the end of the last one. But the
-    sleep doesn't count time spent suspended while the clock does, and the clock
-    can be set back. Then only the time slept was observed (#48).
+    Windows are contiguous, so normally it starts where the last one ended. But
+    the sleep doesn't count time spent suspended while the clock does, and the
+    clock can be set back. Then only the time slept was observed (#48).
     """
     elapsed = (now - last_run).total_seconds()
-    if 0 <= elapsed <= slept + MAX_WINDOW_DELAY:
-        return last_run
-    return now - timedelta(seconds=slept)
+    observed = timedelta(seconds=slept)
+    if elapsed < 0:
+        return now - observed, now
+    if elapsed > slept + MAX_WINDOW_DELAY:
+        # Input from both sides of a suspend is in this window. Most of it is
+        # probably from before: we wake up with only a rest of the sleep left.
+        return last_run, last_run + observed
+    return last_run, now
 
 
 def build_event(
@@ -199,9 +206,10 @@ def main(
         keyboard_data = keyboard.next_event()
         mouse_data = mouse.next_event()
         seq += 1
+        start, end = window_bounds(last_run, now, time_to_sleep)
         e, pulsetime = build_event(
-            window_start(last_run, now, time_to_sleep),
-            now,
+            start,
+            end,
             keyboard_data,
             mouse_data,
             seq,

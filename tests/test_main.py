@@ -9,7 +9,7 @@ from unittest import mock
 from aw_transform.heartbeats import heartbeat_reduce
 from click.testing import CliRunner
 
-from aw_watcher_input.main import _disconnect, build_event, main, window_start
+from aw_watcher_input.main import _disconnect, build_event, main, window_bounds
 
 POLL_TIME = 5
 TIMEOUT = POLL_TIME + 0.1
@@ -80,28 +80,34 @@ class TestHeartbeatMerge(unittest.TestCase):
         self.assertEqual(pulsetime, 0.0)
 
 
-class TestWindowStart(unittest.TestCase):
+class TestWindowBounds(unittest.TestCase):
     def test_windows_are_contiguous(self):
         for late in (0, 0.2, 4):
             now = T0 + timedelta(seconds=POLL_TIME + late)
-            self.assertEqual(window_start(T0, now, POLL_TIME), T0)
+            self.assertEqual(window_bounds(T0, now, POLL_TIME), (T0, now))
 
     def test_suspended_time_is_left_out(self):
+        # Keys pressed just before closing the lid stay on that evening.
         now = T0 + timedelta(hours=8)
-        self.assertEqual(window_start(T0, now, POLL_TIME), now - WINDOW)
+        self.assertEqual(window_bounds(T0, now, POLL_TIME), (T0, T0 + WINDOW))
 
     def test_clock_set_back(self):
         now = T0 - timedelta(hours=1)
-        self.assertEqual(window_start(T0, now, POLL_TIME), now - WINDOW)
+        self.assertEqual(window_bounds(T0, now, POLL_TIME), (now - WINDOW, now))
 
     def test_idle_time_does_not_merge_across_a_suspend(self):
         now = T0 + timedelta(hours=8)
-        windows = [(T0 - WINDOW, T0), (window_start(T0, now, POLL_TIME), now)]
+        windows = [
+            (T0 - WINDOW, T0),
+            window_bounds(T0, now, POLL_TIME),
+            (now, now + WINDOW),
+        ]
         events = [
             build_event(start, end, {"presses": 0}, {"clicks": 0}, 1, POLL_TIME)[0]
             for start, end in windows
         ]
-        self.assertEqual(len(heartbeat_reduce(events, TIMEOUT)), 2)
+        merged = heartbeat_reduce(events, TIMEOUT)
+        self.assertEqual([e.duration for e in merged], [2 * WINDOW, WINDOW])
 
 
 class TestStop(unittest.TestCase):
