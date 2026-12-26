@@ -4,6 +4,7 @@
   "description": "",
   "main": "index.js",
   "scripts": {
+    "build": "pug src/index.pug -o dist/ && browserify src/index.js -o dist/bundle.js",
     "test": "echo \"Error: no test specified\" && exit 1"
   },
   "repository": {
@@ -19,5 +20,9 @@
   "dependencies": {
     "aw-client": "^0.3.0",
     "chart.js": "^4.5.1"
+  },
+  "devDependencies": {
+    "browserify": "^17.0.1",
+    "pug-cli": "^1.0.0-alpha6"
   }
 }
