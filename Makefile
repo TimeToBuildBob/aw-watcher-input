@@ -4,15 +4,14 @@ build:
 	poetry install
 
 test:
-	poetry run aw-watcher-input --help  # Ensures that it at least starts
 	poetry run python -m unittest discover -s tests -v
+	poetry run aw-watcher-input --help  # Ensures that it at least starts
 	make typecheck
 
 typecheck:
 	poetry run mypy src/aw_watcher_input --ignore-missing-imports
 
 build-vis:
-	#npm install -g pug-cli browserify
 	cd visualization && make build
 
 package:

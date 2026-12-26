@@ -17,6 +17,8 @@ Make sure you have Python 3.7+ and `poetry` installed, then install with `poetry
 
 Run `poetry run aw-watcher-input --help` for usage instructions.
 
+The watcher sends one event every `poll_time` seconds (default 5). Plain numbers are seconds; you can also write e.g. `30s`, `2m` or `1h`. Change it with `--poll-time`, or set `poll_time` in `aw-watcher-input.toml` in the ActivityWatch config directory (e.g. `~/.config/activitywatch/aw-watcher-input/` on Linux), which is useful when aw-qt starts the watcher without arguments. A commented-out default config is written there on first run.
+
 We might eventually create binary builds (like the ones bundled with ActivityWatch for aw-watcher-afk and aw-watcher-window) to make it easier to get this watcher up and running, but it's still a bit too early for that.
 
 
@@ -48,9 +50,8 @@ First, you need to build it, which you can do by:
 
 ```sh
 cd visualization/
-npm install -g pug-cli browserify  # might need sudo
 npm install
-make build
+npm run build
 ```
 
 You can then configure aw-server or aw-server-rust to host the custom visualization.
@@ -74,6 +75,8 @@ You then need to restart aw-server/aw-server-rust for the changes to take effect
 Once the server is restarted, you can open the Activity view in the web UI, click "Edit view", then "Add visualization", then click the cogwheel and select "Custom visualization". This will open a popup asking for which visualization, here enter "aw-watcher-input".
 
 It should now work. Click save and you're done!
+
+The custom visualization supports both light and dark mode, and will follow the ActivityWatch Theme setting (including "Auto (System)").
 
 # Notes
 
