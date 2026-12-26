@@ -1,7 +1,10 @@
 import logging
 import math
 import os
-from datetime import datetime, timezone
+import signal
+import sys
+import threading
+from datetime import datetime, timedelta, timezone
 from time import sleep
 from typing import Dict, Optional, Tuple
 
@@ -13,6 +16,24 @@ from aw_watcher_afk.listeners import EventFactory, KeyboardListener, MouseListen
 from aw_watcher_input.config import load_config, parse_duration
 
 logger = logging.getLogger(__name__)
+
+
+# How much longer than its sleep a poll window may take before we conclude that
+# the computer was suspended, or its clock set, in the middle of it.
+MAX_WINDOW_DELAY = 5.0
+
+
+def window_start(last_run: datetime, now: datetime, slept: float) -> datetime:
+    """Start of the poll window that ends now.
+
+    Windows are contiguous, so normally that is the end of the last one. But the
+    sleep doesn't count time spent suspended while the clock does, and the clock
+    can be set back. Then only the time slept was observed (#48).
+    """
+    elapsed = (now - last_run).total_seconds()
+    if 0 <= elapsed <= slept + MAX_WINDOW_DELAY:
+        return last_run
+    return now - timedelta(seconds=slept)
 
 
 def build_event(
@@ -41,6 +62,18 @@ def build_event(
         data["seq"] = seq
         pulsetime = 0.0
     return Event(timestamp=last_run, duration=(now - last_run), data=data), pulsetime
+
+
+def _disconnect(client: aw_client.ActivityWatchClient, timeout: float = 3) -> None:
+    """Tell aw-client that we are stopping.
+
+    It holds the last window back to merge it with the next one, and can only
+    save it if it is told (#48). It also waits for a request that is under way,
+    which must not keep us from stopping when the server doesn't answer.
+    """
+    thread = threading.Thread(target=client.disconnect, daemon=True)
+    thread.start()
+    thread.join(timeout)
 
 
 class Duration(click.ParamType):
@@ -136,6 +169,11 @@ def main(
     client.create_bucket(bucket_name, eventtype, queued=True)
     client.connect()
 
+    # aw-qt and aw-tauri stop us with SIGTERM, which by default ends Python on the
+    # spot. Exit normally instead, so that the last window can be saved.
+    click.get_current_context().call_on_close(lambda: _disconnect(client))
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+
     keyboard, mouse = _create_listeners()
     keyboard.start()
     mouse.start()
@@ -162,7 +200,12 @@ def main(
         mouse_data = mouse.next_event()
         seq += 1
         e, pulsetime = build_event(
-            last_run, now, keyboard_data, mouse_data, seq, poll_time
+            window_start(last_run, now, time_to_sleep),
+            now,
+            keyboard_data,
+            mouse_data,
+            seq,
+            poll_time,
         )
 
         if pulsetime > 0:
