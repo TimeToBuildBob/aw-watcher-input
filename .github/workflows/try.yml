@@ -1,0 +1,39 @@
+name: Try uinput mouse
+on:
+  push:
+    branches: [try/uinput-mouse]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  try:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        build: [v0.14.6, nightly]
+    steps:
+      - uses: actions/checkout@v4
+      - name: System setup
+        run: |
+          sudo modprobe uinput || { sudo apt-get update -q && sudo apt-get install -yq linux-modules-extra-$(uname -r) && sudo modprobe uinput; }
+          ls -l /dev/uinput
+          sudo pip install --break-system-packages evdev
+          which Xvfb || { sudo apt-get update -q && sudo apt-get install -yq xvfb; }
+      - name: Get the build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir dl && cd dl
+          if [ "${{ matrix.build }}" = nightly ]; then
+            gh run download 52439378917 --repo ActivityWatch/activitywatch -n builds-manylinux_2_28-qt-py3.9
+          else
+            gh release download v0.14.6 --repo ActivityWatch/activitywatch -p activitywatch-v0.14.6-linux-x86_64-manylinux_2_28.zip
+          fi
+          find . -type f | head
+          unzip -q "$(find . -name '*.zip' | head -1)" -d ../aw
+      - name: Try
+        run: |
+          bin=$(find "$PWD/aw" -type f -name aw-watcher-input | head -1); echo "$bin"
+          sudo xvfb-run -a python3 tryout/try_uinput.py "$bin"
